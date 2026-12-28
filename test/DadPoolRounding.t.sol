@@ -140,6 +140,10 @@ contract DadPoolRoundingTest is PoolTestBase {
         } else {
             _swap(bob, output, quote);
         }
+        // A trader who is also the recipient still cannot come out ahead after collecting.
+        (uint256 owedA, uint256 owedB) = pool.pendingFees();
+        if (owedA != 0) pool.collectFees(address(a));
+        if (owedB != 0) pool.collectFees(address(b));
         assertLe(input.balanceOf(bob), FUNDS, "profitable swap reversal");
         assertEq(pool.totalSupply(), supply);
         (uint256 afterA, uint256 afterB) = pool.getReserves();
@@ -182,9 +186,10 @@ contract DadPoolRoundingTest is PoolTestBase {
         _add(alice, 1_000_000, 1_000_000);
         uint256[6] memory amounts = [uint256(99), 100, 199, 200, 201, 399];
         uint256[6] memory wholeFees = [uint256(0), 1, 1, 2, 2, 3];
-        uint256[6] memory payouts = [uint256(0), 0, 0, 1, 1, 1];
+        // Half of each fee, with the sub-unit remainder carried: 0.495, 0.995, 1.99, 1.99, 1.995, 2.99.
+        uint256[6] memory payouts = [uint256(0), 0, 1, 1, 1, 2];
         for (uint256 i; i < amounts.length; ++i) {
-            uint256 beforeFee = a.balanceOf(community);
+            (uint256 beforeFee,) = pool.pendingFees();
             uint256 out = pool.quoteOut(address(a), amounts[i]);
             vm.startPrank(bob);
             a.approve(address(pool), amounts[i]);
@@ -192,8 +197,13 @@ contract DadPoolRoundingTest is PoolTestBase {
             emit DadPool.Swap(bob, address(a), amounts[i], out, wholeFees[i] - payouts[i], payouts[i]);
             pool.swap(address(a), amounts[i], out, block.timestamp);
             vm.stopPrank();
-            assertEq(a.balanceOf(community) - beforeFee, payouts[i]);
+            (uint256 afterFee,) = pool.pendingFees();
+            assertEq(afterFee - beforeFee, payouts[i]);
         }
+        assertEq(a.balanceOf(community), 0);
+        // 1,198 units at 1% is 11.98, and half of that is 5.99.
+        assertEq(pool.collectFees(address(a)), 5);
+        assertEq(a.balanceOf(community), 5);
     }
 
     function test_zeroAndUint256MaxInputsFailBeforeMovingFunds() public {

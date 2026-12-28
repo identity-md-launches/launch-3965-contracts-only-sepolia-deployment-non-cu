@@ -52,7 +52,7 @@ contract DadPoolSequenceInvariantTest is Test {
             vm.stopPrank();
         }
         handler = new MultiPoolHandler(factory, pools, users, 1e12);
-        bytes4[] memory actions = new bytes4[](8);
+        bytes4[] memory actions = new bytes4[](9);
         actions[0] = handler.add.selector;
         actions[1] = handler.remove.selector;
         actions[2] = handler.trade.selector;
@@ -61,6 +61,7 @@ contract DadPoolSequenceInvariantTest is Test {
         actions[5] = handler.transferShares.selector;
         actions[6] = handler.roundTrip.selector;
         actions[7] = handler.rejectInvalid.selector;
+        actions[8] = handler.collect.selector;
         targetContract(address(handler));
         targetSelector(FuzzSelector({addr: address(handler), selectors: actions}));
     }
@@ -82,7 +83,7 @@ contract DadPoolSequenceInvariantTest is Test {
         for (uint256 id; id < 3; ++id) {
             handler.add(id, 0, 100_000, 300_000, false);
             handler.add(id, 1, 20_000, 60_000, false);
-            // 40,000 raw units also pays a nonzero recipient fee in the 1-bps pool.
+            // 40,000 raw units also accrues a nonzero recipient fee in the 1-bps pool.
             handler.trade(id, 2, 40_000, false, false);
             handler.trade(id, 3, 40_000, true, false);
             handler.transferShares(id, 0, 1, 1000, true);
@@ -91,6 +92,9 @@ contract DadPoolSequenceInvariantTest is Test {
             handler.skim(id, 2);
             handler.rejectInvalid(id, 0, 0);
             handler.remove(id, 0, 0, true);
+            handler.assertState();
+            handler.collect(id, 0, false);
+            handler.collect(id, 1, true);
             handler.assertState();
             (uint256 feesA, uint256 feesB) = handler.collectedFees(id);
             if (id == 0) {
@@ -112,6 +116,7 @@ contract DadPoolSequenceInvariantTest is Test {
         assertGt(handler.trades(), 0);
         assertGt(handler.donations(), 0);
         assertGt(handler.skims(), 0);
+        assertGt(handler.collections(), 0);
         assertGt(handler.transfers(), 0);
         assertGt(handler.roundTrips(), 0);
         assertGt(handler.rejectedCalls(), 0);

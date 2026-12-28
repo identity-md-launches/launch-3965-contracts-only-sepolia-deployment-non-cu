@@ -58,6 +58,17 @@ contract DadPoolWalletGasTest is PoolTestBase, WalletGas {
         _assertBacking(10_000 ether, 40_000 ether);
     }
 
+    function test_feeCollectionAtWalletGas() public {
+        _add(alice, 10_000 ether, 40_000 ether);
+        _swap(bob, a, 1 ether);
+        _swap(bob, b, 1 ether);
+        assertSameAtWalletGas(carol, address(pool), abi.encodeCall(pool.collectFees, (address(a))));
+        assertSameAtWalletGas(carol, address(pool), abi.encodeCall(pool.collectFees, (address(b))));
+        (uint256 owedA, uint256 owedB) = pool.pendingFees();
+        assertEq(owedA, 0.0015 ether);
+        assertEq(owedB, 0.0015 ether);
+    }
+
     function test_swapWithoutPayoutAtWalletGas() public {
         pool = _create(100, address(0));
         _add(alice, 10_000, 40_000);

@@ -59,7 +59,7 @@ contract DadPoolAtomicityTest is PoolTestBase {
         }
     }
 
-    function test_swapOutputFailureRevertsInputAndAlreadyPaidLocalFee() public {
+    function test_swapOutputFailureRevertsInputAndAccruedLocalFee() public {
         _add(alice, 10_000, 30_000);
         uint256 out = pool.quoteOut(address(a), 1_000);
         for (uint256 i = 1; i <= 5; ++i) {
@@ -75,23 +75,34 @@ contract DadPoolAtomicityTest is PoolTestBase {
         assertEq(a.allowance(bob, address(pool)), 1_000_000);
     }
 
-    function test_feePayoutFailureRevertsInputBeforeOutputCanLeave() public {
+    /// @dev Swaps only accrue the recipient's share, so a failing payout is confined to collectFees. The
+    /// recipient alone gains from an excess credit: the pool's debit is still exact.
+    function test_feePayoutFailureLeavesTheAccruedShareCollectable() public {
         _add(alice, 10_000, 10_000);
+        HostileAsset(address(a)).configure(address(pool), HostileAsset.Mode.RevertTransfer);
+        uint256 out = _swap(bob, a, 1_000);
         for (uint256 i = 1; i <= 5; ++i) {
             HostileAsset.Mode mode = HostileAsset.Mode(i);
+            if (mode == HostileAsset.Mode.OverCredit) continue;
             HostileAsset(address(a)).configure(address(pool), mode);
             bytes32 beforeState = _stateHash();
             vm.prank(bob);
             vm.expectRevert(_error(mode, address(a), address(pool), community, 5));
-            pool.swap(address(a), 1_000, 1, block.timestamp);
+            pool.collectFees(address(a));
             assertEq(_stateHash(), beforeState);
         }
+        HostileAsset(address(a)).configure(address(pool), HostileAsset.Mode.OverCredit);
+        assertEq(pool.collectFees(address(a)), 5);
+        assertEq(a.balanceOf(community), 6);
+        assertEq(a.balanceOf(address(pool)), 10_995);
+        _assertBacking(10_995, 10_000 - out);
     }
 
     function test_lastWithdrawalRollsBackFirstPayoutAndBurnOnSecondLegFailure() public {
         uint256 shares = _add(alice, 10_000, 10_000);
         for (uint256 i = 1; i <= 5; ++i) {
             HostileAsset.Mode mode = HostileAsset.Mode(i);
+            if (mode == HostileAsset.Mode.OverCredit) continue;
             HostileAsset(address(b)).configure(address(pool), mode);
             bytes32 beforeState = _stateHash();
             vm.prank(alice);
@@ -101,7 +112,14 @@ contract DadPoolAtomicityTest is PoolTestBase {
         }
         HostileAsset(address(b)).configure(address(pool), HostileAsset.Mode.Normal);
         vm.prank(alice);
-        pool.removeLiquidity(shares, 9_000, 9_000, block.timestamp);
+        pool.removeLiquidity(shares / 2, 4_500, 4_500, block.timestamp);
+        _assertBacking(5_500, 5_500);
+
+        // An exit requires the pool's own debit to be exact. Extra units a token hands the LP cost it nothing.
+        HostileAsset(address(b)).configure(address(pool), HostileAsset.Mode.OverCredit);
+        vm.prank(alice);
+        pool.removeLiquidity(shares / 2, 4_500, 4_500, block.timestamp);
+        assertEq(b.balanceOf(alice), FUNDS - 10_000 + 9_001);
         assertEq(pool.totalSupply(), 1000);
         _assertBacking(1000, 1000);
     }
@@ -202,7 +220,9 @@ contract DadPoolAtomicityTest is PoolTestBase {
 
     function _stateHash() private view returns (bytes32) {
         (uint256 x, uint256 y) = pool.getReserves();
-        bytes32 state = keccak256(abi.encode(x, y, pool.totalSupply(), a.totalSupply(), b.totalSupply()));
+        (uint256 owedA, uint256 owedB) = pool.pendingFees();
+        bytes32 state =
+            keccak256(abi.encode(x, y, owedA, owedB, pool.totalSupply(), a.totalSupply(), b.totalSupply()));
         address[6] memory accounts = [address(pool), alice, bob, carol, community, pool.DEAD()];
         for (uint256 i; i < accounts.length; ++i) {
             address who = accounts[i];

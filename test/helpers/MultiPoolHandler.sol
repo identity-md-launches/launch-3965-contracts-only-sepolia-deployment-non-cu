@@ -16,8 +16,14 @@ contract MultiPoolHandler is Test {
         uint256 supply;
         uint256 surplusA;
         uint256 surplusB;
+        // Whole fee units ever booked for the local recipient, and how many of them it has been paid.
         uint256 feesA;
         uint256 feesB;
+        uint256 paidA;
+        uint256 paidB;
+        // Cumulative input * fee rate, in units of 1/10_000.
+        uint256 scaledA;
+        uint256 scaledB;
     }
 
     DadPoolFactory private immutable factory;
@@ -40,6 +46,7 @@ contract MultiPoolHandler is Test {
     uint256 public trades;
     uint256 public donations;
     uint256 public skims;
+    uint256 public collections;
     uint256 public transfers;
     uint256 public roundTrips;
     uint256 public rejectedCalls;
@@ -138,6 +145,10 @@ contract MultiPoolHandler is Test {
 
     function skim(uint256 poolSeed, uint256 actorSeed) external {
         _skim(poolSeed % 3, actorSeed % 4);
+    }
+
+    function collect(uint256 poolSeed, uint256 actorSeed, bool tokenB) external {
+        _collect(poolSeed % 3, actorSeed % 4, tokenB);
     }
 
     function transferShares(
@@ -312,18 +323,16 @@ contract MultiPoolHandler is Test {
         uint256 adjustedX = x * 10_000 + amount * (10_000 - feeRates[id]);
         assertGe(adjustedX * (y - out), x * y * 10_000, "swap overpaid");
         assertLt(adjustedX * (y - out - 1), x * y * 10_000, "swap underpaid");
-        uint256 paid = recipients[id] == address(0) ? 0 : amount * feeRates[id] / 20_000;
+        uint256 booked = _book(id, amount, reverse);
         Ledger storage next = ledgers[id];
         if (reverse) {
-            next.y += amount - paid;
+            next.y += amount - booked;
             next.x -= out;
-            next.feesB += paid;
             walletsB[actor] -= amount;
             walletsA[actor] += out;
         } else {
-            next.x += amount - paid;
+            next.x += amount - booked;
             next.y -= out;
-            next.feesA += paid;
             walletsA[actor] -= amount;
             walletsB[actor] += out;
         }
@@ -331,6 +340,44 @@ contract MultiPoolHandler is Test {
         if (actualA * actualB < old.x * old.y) productDecreased = true;
         assertGe(actualA * actualB, old.x * old.y, "k decreased across swap");
         assertEq(pools[id].totalSupply(), old.supply, "swap changed LP supply");
+    }
+
+    /// @dev The recipient is owed the largest whole amount that is at most half of all fees so far and at
+    /// most this swap's own whole fee. Constrained by inequalities, without recomputing the pool's carry.
+    function _book(uint256 id, uint256 amount, bool reverse) private returns (uint256 booked) {
+        Ledger storage l = ledgers[id];
+        (uint256 pendingA, uint256 pendingB) = pools[id].pendingFees();
+        uint256 total = reverse ? pendingB + l.paidB : pendingA + l.paidA;
+        booked = total - (reverse ? l.feesB : l.feesA);
+        if (recipients[id] == address(0)) {
+            assertEq(booked, 0, "fee booked without a recipient");
+            return 0;
+        }
+        uint256 fee = amount * feeRates[id];
+        uint256 scaled = fee + (reverse ? l.scaledB : l.scaledA);
+        assertLe(booked, fee / 10_000, "booked more than the swap's fee");
+        assertLe(total * 20_000, scaled, "recipient overpaid");
+        assertTrue(booked == fee / 10_000 || (total + 1) * 20_000 > scaled, "recipient underpaid");
+        if (reverse) (l.feesB, l.scaledB) = (total, scaled);
+        else (l.feesA, l.scaledA) = (total, scaled);
+    }
+
+    /// @dev Any user may trigger the payment. assertState proves that only the recipient was credited.
+    function _collect(uint256 id, uint256 actor, bool tokenB) private {
+        Ledger storage l = ledgers[id];
+        uint256 due = tokenB ? l.feesB - l.paidB : l.feesA - l.paidA;
+        address token = address(tokenB ? b : a);
+        vm.prank(users[actor]);
+        if (due == 0) {
+            vm.expectRevert(DadPool.ZeroAmount.selector);
+            pools[id].collectFees(token);
+            ++rejectedCalls;
+            return;
+        }
+        assertEq(pools[id].collectFees(token), due, "collected amount");
+        if (tokenB) l.paidB += due;
+        else l.paidA += due;
+        ++collections;
     }
 
     function _skim(uint256 id, uint256 actor) private {
@@ -357,7 +404,7 @@ contract MultiPoolHandler is Test {
     }
 
     function collectedFees(uint256 id) external view returns (uint256 amountA, uint256 amountB) {
-        return (ledgers[id].feesA, ledgers[id].feesB);
+        return (ledgers[id].paidA, ledgers[id].paidB);
     }
 
     /// @notice All independent pools and wallets must reconcile after EVERY randomized action.
@@ -376,8 +423,8 @@ contract MultiPoolHandler is Test {
             (uint256 x, uint256 y) = pair.getReserves();
             assertEq(x, l.x, "reserve A ledger mismatch");
             assertEq(y, l.y, "reserve B ledger mismatch");
-            assertEq(a.balanceOf(address(pair)), l.x + l.surplusA, "unaccounted A dust");
-            assertEq(b.balanceOf(address(pair)), l.y + l.surplusB, "unaccounted B dust");
+            assertEq(a.balanceOf(address(pair)), l.x + l.surplusA + l.feesA - l.paidA, "unaccounted A dust");
+            assertEq(b.balanceOf(address(pair)), l.y + l.surplusB + l.feesB - l.paidB, "unaccounted B dust");
             assertEq(pair.totalSupply(), l.supply, "LP supply ledger mismatch");
             uint256 lock = l.supply == 0 ? 0 : 1000;
             assertEq(pair.balanceOf(pair.DEAD()), lock, "lock changed");
@@ -411,13 +458,7 @@ contract MultiPoolHandler is Test {
             }
             accountedA += l.x + l.surplusA + l.feesA;
             accountedB += l.y + l.surplusB + l.feesB;
-            if (recipients[id] != address(0)) {
-                assertEq(a.balanceOf(recipients[id]), l.feesA, "local A fee leakage");
-                assertEq(b.balanceOf(recipients[id]), l.feesB, "local B fee leakage");
-                assertEq(pair.balanceOf(recipients[id]), 0, "recipient got unsolicited LP shares");
-            } else {
-                assertEq(l.feesA + l.feesB, 0);
-            }
+            _assertFees(id, l);
             assertEq(pair.swapFeeBps(), feeRates[id]);
             assertEq(pair.feeRecipient(), recipients[id]);
             assertEq(pair.dadDidHash(), dids[id]);
@@ -437,7 +478,20 @@ contract MultiPoolHandler is Test {
         assertEq(factory.allPoolsLength(), 3);
     }
 
-    /// @dev Actually redeem every circulating claim, then recover only donations. The reserve
+    function _assertFees(uint256 id, Ledger memory l) private view {
+        (uint256 pendingA, uint256 pendingB) = pools[id].pendingFees();
+        assertEq(pendingA, l.feesA - l.paidA, "pending A fee mismatch");
+        assertEq(pendingB, l.feesB - l.paidB, "pending B fee mismatch");
+        if (recipients[id] != address(0)) {
+            assertEq(a.balanceOf(recipients[id]), l.paidA, "local A fee leakage");
+            assertEq(b.balanceOf(recipients[id]), l.paidB, "local B fee leakage");
+            assertEq(pools[id].balanceOf(recipients[id]), 0, "recipient got unsolicited LP shares");
+        } else {
+            assertEq(l.feesA + l.feesB, 0);
+        }
+    }
+
+    /// @dev Actually redeem every circulating claim, pay the recipient, then recover only donations. The reserve
     /// remainder backs exactly the permanent lock; it is not misclassified as recoverable dust.
     function closeAll() external {
         for (uint256 id; id < 3; ++id) {
@@ -445,6 +499,8 @@ contract MultiPoolHandler is Test {
                 uint256 shares = claims[id][actor];
                 if (shares != 0) _remove(id, actor, shares);
             }
+            _collect(id, 0, false);
+            _collect(id, 1, true);
             _skim(id, 0);
             uint256 supply = pools[id].totalSupply();
             assertTrue(supply == 0 || supply == 1000);
