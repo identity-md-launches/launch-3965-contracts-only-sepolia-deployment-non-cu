@@ -67,6 +67,9 @@ contract DadPoolFactoryTest is PoolTestBase {
         assertEq(second.tokenA(), address(b));
         assertEq(second.tokenB(), address(a));
         assertEq(second.feeRecipient(), carol);
+        (uint256 owedToCarol,) = second.pendingFees();
+        assertEq(owedToCarol, 0.05 ether);
+        assertEq(second.collectFees(address(b)), 0.05 ether);
         assertEq(b.balanceOf(carol), FUNDS + 0.05 ether);
         assertEq(b.balanceOf(community), 0);
         assertEq(b.balanceOf(address(factory)), 0);

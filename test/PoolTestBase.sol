@@ -66,9 +66,11 @@ abstract contract PoolTestBase is Test {
 
     function _assertBacking(uint256 expectedA, uint256 expectedB) internal view {
         (uint256 x, uint256 y) = pool.getReserves();
+        (uint256 owedA, uint256 owedB) = pool.pendingFees();
         assertEq(x, expectedA);
         assertEq(y, expectedB);
-        assertEq(a.balanceOf(address(pool)), expectedA);
-        assertEq(b.balanceOf(address(pool)), expectedB);
+        // The pool holds exactly its reserves plus the recipient's uncollected fees.
+        assertEq(a.balanceOf(address(pool)), expectedA + owedA);
+        assertEq(b.balanceOf(address(pool)), expectedB + owedB);
     }
 }

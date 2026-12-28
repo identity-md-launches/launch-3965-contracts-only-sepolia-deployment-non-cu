@@ -19,6 +19,10 @@ contract PoolHandler is Test {
     uint256 public supply;
     uint256 public feesA;
     uint256 public feesB;
+    uint256 public paidA;
+    uint256 public paidB;
+    uint256 private carryA;
+    uint256 private carryB;
     mapping(address user => uint256 balance) public shares;
     bool public productDecreased;
 
@@ -115,7 +119,12 @@ contract PoolHandler is Test {
         if (_product() < kBefore) productDecreased = true;
         assertEq(actual, out);
         assertEq(input.balanceOf(user), wallet - amount);
-        uint256 payout = amount * 15 / 10_000;
+        // Half of the 30 bps fee at full precision, never more than this swap's whole fee.
+        uint256 accrued = (reverse ? carryB : carryA) + amount * 30 * 5000;
+        uint256 payout = Math.min(accrued / 1e8, amount * 30 / 10_000);
+        accrued -= payout * 1e8;
+        if (reverse) carryB = accrued;
+        else carryA = accrued;
         if (reverse) {
             feesB += payout;
             y += amount - payout;
@@ -125,6 +134,26 @@ contract PoolHandler is Test {
             x += amount - payout;
             y -= out;
         }
+    }
+
+    /// @dev Anyone can trigger the payout. With honest tokens there is never a deficit to write down.
+    function collect(uint256 actor, bool reverse) external {
+        address token = address(reverse ? b : a);
+        uint256 due = reverse ? feesB - paidB : feesA - paidA;
+        (uint256 pendingA, uint256 pendingB) = pool.pendingFees();
+        assertEq(reverse ? pendingB : pendingA, due);
+        vm.startPrank(users[actor % 3]);
+        vm.expectRevert(DadPool.ZeroAmount.selector);
+        pool.syncDeficit();
+        if (due == 0) {
+            vm.expectRevert(DadPool.ZeroAmount.selector);
+            pool.collectFees(token);
+        } else {
+            assertEq(pool.collectFees(token), due);
+        }
+        vm.stopPrank();
+        if (reverse) paidB += due;
+        else paidA += due;
     }
 
     function _product() private view returns (uint256) {
@@ -149,11 +178,12 @@ contract DadPoolInvariantTest is PoolTestBase {
         users = [alice, bob, carol];
         _add(alice, 10_000 ether, 40_000 ether);
         handler = new PoolHandler(pool, users, 10_000 ether, 40_000 ether);
-        bytes4[] memory actions = new bytes4[](4);
+        bytes4[] memory actions = new bytes4[](5);
         actions[0] = handler.add.selector;
         actions[1] = handler.remove.selector;
         actions[2] = handler.transferShares.selector;
         actions[3] = handler.trade.selector;
+        actions[4] = handler.collect.selector;
         targetContract(address(handler));
         targetSelector(FuzzSelector({addr: address(handler), selectors: actions}));
     }
@@ -170,8 +200,9 @@ contract DadPoolInvariantTest is PoolTestBase {
         uint256 knownShares = 1000;
         uint256 claimsA = x * 1000 / supply;
         uint256 claimsB = y * 1000 / supply;
-        uint256 knownA = x + a.balanceOf(community);
-        uint256 knownB = y + b.balanceOf(community);
+        (uint256 owedA, uint256 owedB) = pool.pendingFees();
+        uint256 knownA = x + owedA + a.balanceOf(community);
+        uint256 knownB = y + owedB + b.balanceOf(community);
 
         for (uint256 i; i < users.length; ++i) {
             address user = users[i];
@@ -191,8 +222,10 @@ contract DadPoolInvariantTest is PoolTestBase {
         assertLt(y - claimsB, 4);
         assertEq(knownA, a.totalSupply());
         assertEq(knownB, b.totalSupply());
-        assertEq(a.balanceOf(community), handler.feesA());
-        assertEq(b.balanceOf(community), handler.feesB());
+        assertEq(a.balanceOf(community), handler.paidA());
+        assertEq(b.balanceOf(community), handler.paidB());
+        assertEq(owedA, handler.feesA() - handler.paidA());
+        assertEq(owedB, handler.feesB() - handler.paidB());
         assertEq(a.balanceOf(address(factory)), 0);
         assertEq(b.balanceOf(address(factory)), 0);
         assertEq(factory.totalSupply(), 0);
@@ -220,5 +253,15 @@ contract DadPoolInvariantTest is PoolTestBase {
         assertEq(pool.balanceOf(pool.DEAD()), 1000);
         vm.expectRevert(DadPool.ZeroAmount.selector);
         pool.skimSurplus();
+
+        // Once the recipient is paid, the pool holds its reserves and not one unit more.
+        (uint256 owedA, uint256 owedB) = pool.pendingFees();
+        if (owedA > 0) pool.collectFees(address(a));
+        if (owedB > 0) pool.collectFees(address(b));
+        assertEq(a.balanceOf(community), handler.feesA());
+        assertEq(b.balanceOf(community), handler.feesB());
+        (uint256 lockedA, uint256 lockedB) = pool.getReserves();
+        assertEq(a.balanceOf(address(pool)), lockedA);
+        assertEq(b.balanceOf(address(pool)), lockedB);
     }
 }

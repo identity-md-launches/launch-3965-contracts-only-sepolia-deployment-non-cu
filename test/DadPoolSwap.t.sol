@@ -17,7 +17,15 @@ contract DadPoolSwapTest is PoolTestBase {
         pool.swap(address(a), 300, 865, block.timestamp);
         vm.stopPrank();
         _assertBacking(10_299, 29_135);
+        (uint256 owedA, uint256 owedB) = pool.pendingFees();
+        assertEq(owedA, 1);
+        assertEq(owedB, 0);
+        assertEq(a.balanceOf(community), 0);
+        assertEq(a.balanceOf(address(pool)), 10_300);
+        pool.collectFees(address(a));
         assertEq(a.balanceOf(community), 1);
+        assertEq(a.balanceOf(address(pool)), 10_299);
+        _assertBacking(10_299, 29_135);
         assertEq(a.balanceOf(bob), FUNDS - 300);
         assertEq(b.balanceOf(bob), FUNDS + 865);
         assertEq(a.balanceOf(address(factory)), 0);
@@ -51,7 +59,11 @@ contract DadPoolSwapTest is PoolTestBase {
         _add(alice, 10 ether, 10 ether);
         uint256 out = _swap(bob, b, 1 ether);
         _assertBacking(10 ether - out, 11 ether - 0.0015 ether);
+        assertEq(b.balanceOf(bob), FUNDS - 1 ether);
+        vm.prank(carol);
+        assertEq(pool.collectFees(address(b)), 0.0015 ether);
         assertEq(b.balanceOf(bob), FUNDS - 1 ether + 0.0015 ether);
+        assertEq(b.balanceOf(carol), FUNDS);
         assertEq(a.balanceOf(bob), FUNDS + out);
     }
 
@@ -126,7 +138,14 @@ contract DadPoolSwapTest is PoolTestBase {
         assertGe(scaledX * (ry - output), rx * ry * 10_000);
         assertLt(scaledX * (ry - output - 1), rx * ry * 10_000);
         uint256 paid = local ? input * bps / 20_000 : 0;
-        assertEq(inToken.balanceOf(community), paid);
+        (uint256 owedA, uint256 owedB) = pool.pendingFees();
+        assertEq(reverse ? owedB : owedA, paid);
+        assertEq(reverse ? owedA : owedB, 0);
+        assertEq(inToken.balanceOf(community), 0);
+        if (paid > 0) {
+            pool.collectFees(address(inToken));
+            assertEq(inToken.balanceOf(community), paid);
+        }
         assertEq(pool.totalSupply(), supply);
         assertGe((rx + input - paid) * (ry - output), rx * ry);
         if (reverse) _assertBacking(ry - output, rx + input - paid);

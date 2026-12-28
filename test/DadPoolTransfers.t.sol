@@ -72,6 +72,8 @@ contract TransferProbe is TestAsset {
         _mustBeGuarded(abi.encodeCall(target.removeLiquidity, (1, 0, 0, block.timestamp)));
         _mustBeGuarded(abi.encodeCall(target.swap, (address(this), 1, 0, block.timestamp)));
         _mustBeGuarded(abi.encodeCall(target.skimSurplus, ()));
+        _mustBeGuarded(abi.encodeCall(target.collectFees, (address(this))));
+        _mustBeGuarded(abi.encodeCall(target.syncDeficit, ()));
         (observedA, observedB) = target.getReserves();
         observedSupply = target.totalSupply();
         ++callbacks;
@@ -133,7 +135,7 @@ contract DadPoolTransfersTest is PoolTestBase {
         assertEq(pool.balanceOf(bob), 0);
     }
 
-    function test_taxOnSwapInputOutputOrLocalFeeRevertsAllEffects() public {
+    function test_taxOnSwapInputOrOutputRevertsAllEffects() public {
         _add(alice, 10 ether, 10 ether);
         probe.configure(pool, bob, TransferProbe.Mode.ShortCredit);
         vm.startPrank(bob);
@@ -143,11 +145,9 @@ contract DadPoolTransfersTest is PoolTestBase {
         pool.swap(address(a), 1 ether, 1, block.timestamp);
         vm.stopPrank();
 
-        // When A is input, its only outgoing transfer is the recipient fee.
+        // A trader's output must arrive in full: the quote and minOut are in units the pool sends.
         probe.configure(pool, address(pool), TransferProbe.Mode.ShortCredit);
         vm.startPrank(bob);
-        _expectInexact();
-        pool.swap(address(a), 1 ether, 1, block.timestamp);
         _expectInexact();
         pool.swap(address(b), 1 ether, 1, block.timestamp);
         vm.stopPrank();
@@ -156,6 +156,56 @@ contract DadPoolTransfersTest is PoolTestBase {
         assertEq(b.balanceOf(community), 0);
         assertEq(a.balanceOf(bob), FUNDS);
         assertEq(b.balanceOf(bob), FUNDS);
+        (uint256 owedA, uint256 owedB) = pool.pendingFees();
+        assertEq(owedA + owedB, 0);
+    }
+
+    /// @dev The exit freeze: a token that starts crediting receivers short must not lock either reserve.
+    function test_lpCanExitWhenTokenStartsCreditingReceiversShort() public {
+        uint256 shares = _add(alice, 10 ether, 10 ether);
+        probe.configure(pool, address(pool), TransferProbe.Mode.ShortCredit);
+
+        // The minima are measured against what actually arrived, so the LP is never surprised.
+        vm.startPrank(alice);
+        vm.expectRevert(DadPool.Slippage.selector);
+        pool.removeLiquidity(1 ether, 1 ether, 1 ether, block.timestamp);
+        assertEq(pool.balanceOf(alice), shares);
+
+        (uint256 outA, uint256 outB) = pool.removeLiquidity(1 ether, 1 ether - 1, 1 ether, block.timestamp);
+        assertEq(outA, 1 ether);
+        assertEq(outB, 1 ether);
+        assertEq(a.balanceOf(alice), FUNDS - 10 ether + 1 ether - 1);
+        assertEq(b.balanceOf(alice), FUNDS - 10 ether + 1 ether);
+        _assertBacking(9 ether, 9 ether);
+
+        pool.removeLiquidity(shares - 1 ether, 0, 0, block.timestamp);
+        vm.stopPrank();
+        assertEq(pool.balanceOf(alice), 0);
+        assertEq(pool.totalSupply(), 1000);
+        _assertBacking(1000, 1000);
+    }
+
+    /// @dev Swaps no longer transfer to the recipient, so a taxed payout only reduces what it collects.
+    function test_shortCreditedFeePayoutAffectsOnlyTheRecipient() public {
+        _add(alice, 10 ether, 10 ether);
+        probe.configure(pool, address(pool), TransferProbe.Mode.ShortCredit);
+        uint256 out = _swap(bob, a, 1 ether);
+        _assertBacking(11 ether - 0.005 ether, 10 ether - out);
+        assertEq(pool.collectFees(address(a)), 0.005 ether);
+        assertEq(a.balanceOf(community), 0.005 ether - 1);
+        _assertBacking(11 ether - 0.005 ether, 10 ether - out);
+        assertEq(a.balanceOf(address(pool)), 11 ether - 0.005 ether);
+    }
+
+    function test_surchargeOnFeePayoutRollsBackCollection() public {
+        _add(alice, 10 ether, 10 ether);
+        _swap(bob, a, 1 ether);
+        probe.configure(pool, address(pool), TransferProbe.Mode.ExtraDebit);
+        _expectInexact();
+        pool.collectFees(address(a));
+        (uint256 owedA,) = pool.pendingFees();
+        assertEq(owedA, 0.005 ether);
+        assertEq(a.balanceOf(community), 0);
     }
 
     function test_surchargeOnWithdrawalRollsBackBurn() public {
@@ -227,6 +277,9 @@ contract DadPoolTransfersTest is PoolTestBase {
         a.transfer(address(pool), 100);
         pool.skimSurplus();
         _checkObservation(5);
+
+        pool.collectFees(address(a));
+        _checkObservation(6);
     }
 
     function _checkObservation(uint256 expectedCount) private view {
