@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "DadPoolFactory",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "Sepolia application entry point: DadPoolFactory is a permissionless non-token registry (DPFL, totalSupply 0) with no constructor arguments, owner, global admin, upgrade proxy or protocol fee. Its createPool function deploys isolated DadPool instances with immutable reserve tokens, DID hash, swap fee capped at 100 bps and optional local fee recipient. DLP receipts use the fixed name D@D Liquidity Share, start with zero supply and permanently lock 1000 raw LP units on first liquidity addition. A configured local recipient receives half the swap fee, rounded down; the remainder compounds in reserves. With payouts disabled, the full fee compounds. The accepted post-launch smoke workflow is DeploySepolia.smokeOn in script/DeploySepolia.s.sol, using the confirmed factory, authorized operator, actual organization DID hash and selected fee. That script deploys MockReserveA (MRA) and MockReserveB (MRB), each with 1000000 tokens minted to the operator, and registers one DadPool through the factory with local payouts disabled. It exercises add, swap and partial removal. The smoke pool and mocks are script-created contracts, not separate launch entries. This manifest performs no initialization, liquidity seeding or ETH funding. Live smoke transactions and explorer verification remain separate post-launch steps; no live deployment or verification is asserted here."
+}
